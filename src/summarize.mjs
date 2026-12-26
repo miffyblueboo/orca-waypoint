@@ -161,7 +161,7 @@ function conversation(id, row, chats, numbers) {
   };
 }
 
-function replyLookup(dispatches, boundaries, replies) {
+function replyWindows(dispatches, boundaries) {
   const unique = new Map([...boundaries, ...dispatches].filter(row => row.session && timestamp(row.start) !== null)
     .map(row => [row.id, row]));
   const windows = groupBy([...unique.values()].sort(byTime), row => row.session);
@@ -173,19 +173,40 @@ function replyLookup(dispatches, boundaries, replies) {
   }
   return row => {
     const start = timestamp(row.start);
-    if (start === null) return null;
-    const until = nextStart.get(row.id) ?? Infinity;
-    let last = null;
-    let lastAt = -Infinity;
-    for (const reply of replies[row.session] ?? []) {
-      const at = timestamp(reply.at);
-      if (at !== null && at >= start && at < until && at >= lastAt && nonempty(reply.text)) {
-        last = reply.text;
-        lastAt = at;
-      }
-    }
-    return last;
+    if (start === null || !row.session) return null;
+    return { session: row.session, start, until: nextStart.get(row.id) ?? Infinity };
   };
+}
+
+export function lastReply(replies, { start, until }) {
+  let last = null;
+  let lastAt = -Infinity;
+  for (const reply of replies) {
+    const at = timestamp(reply.at);
+    if (at !== null && at >= start && at < until && at >= lastAt && nonempty(reply.text)) {
+      last = reply.text;
+      lastAt = at;
+    }
+  }
+  return last;
+}
+
+function failureReason(value) {
+  const text = nonempty(value);
+  if (!text || !(text.startsWith('{') || text.startsWith('['))) return text;
+
+  let report;
+  try {
+    report = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (report?.provenance !== 'worker_report') return null;
+
+  const body = nonempty(report.body);
+  // Workflow receipts only tell the coordinator how to collect the result.
+  const collectCommand = /^(?:(?:先|仅)执行\s+)?(?:python3?\s+(?:-B\s+)?)?\S*\bflow\.py\s+collect(?:\s|$)/u;
+  return body && !collectCommand.test(body) ? report.body : null;
 }
 
 function dispatchDetail(row, getReply, now) {
@@ -196,7 +217,7 @@ function dispatchDetail(row, getReply, now) {
   return {
     id: row.id, state, status, start, end,
     duration: start !== null && durationUntil !== null && durationUntil >= start ? durationUntil - start : null,
-    reason: nonempty(row.reason),
+    reason: failureReason(row.reason),
     reply: getReply(row),
   };
 }
@@ -240,7 +261,7 @@ function summarizeRound(round, index, chats, getReply, requested, now) {
   const mode = state?.mode ?? (kinds.some(kind => ['produce', 'media-plan', 'media-review', 'permission', 'upload', 'draft'].includes(kind))
     ? 'media' : kinds.includes('single') ? 'single' : 'dev');
   const numbers = new Map();
-  for (const row of [...leads, ...children]) {
+  for (const row of children) {
     if (row.session && !numbers.has(row.session)) numbers.set(row.session, numbers.size + 1);
   }
 
@@ -309,14 +330,20 @@ function summarizeRound(round, index, chats, getReply, requested, now) {
   };
 }
 
-export function summarize(data) {
+export function summarize(data, { onReplyWindow } = {}) {
   const { requested, dispatches = [], active = [], warnings = [], boundaries = [], chats = {}, replies = {} } = data;
   if (data.error) return { message: data.error, rounds: [] };
 
   const merged = mergeDispatches(dispatches, active);
   const { rounds, selected } = collectRounds(merged, active, requested);
   if (!selected) return { message: '这个对话没有派出任务。', warnings, rounds: [] };
-  const getReply = replyLookup(merged, boundaries, replies);
+  const windowFor = replyWindows(merged, boundaries);
+  const getReply = row => {
+    const window = windowFor(row);
+    if (!window) return null;
+    onReplyWindow?.(row.id, window);
+    return lastReply(replies[window.session] ?? [], window);
+  };
   const now = timestamp(data.now) ?? Date.now();
   const ordered = rounds.map(round => summarizeRound(round, 0, chats, getReply, requested, now))
     .sort((a, b) => (a.orderAt ?? Infinity) - (b.orderAt ?? Infinity) || a.id.localeCompare(b.id));

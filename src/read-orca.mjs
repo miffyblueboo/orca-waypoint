@@ -3,9 +3,10 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { activeDispatches } from './workflow-state.mjs';
+import { lastReply } from './summarize.mjs';
 
-const defaultDb = join(homedir(), 'Library', 'Application Support', 'Orca');
-const defaultActive = join(homedir(), '.local', 'state', 'orca-workflows', 'active');
+export const defaultDb = join(homedir(), 'Library', 'Application Support', 'Orca');
+export const defaultActive = join(homedir(), '.local', 'state', 'orca-workflows', 'active');
 const dispatchColumns = `
   SELECT d.id, d.rowid AS sequence, d.creator_dispatch_id AS parentId,
          d.creator_orca_session_id AS creator, d.assignee_orca_session_id AS session,
@@ -15,7 +16,7 @@ const dispatchColumns = `
     FROM dispatch_contexts d LEFT JOIN tasks t ON t.id = d.task_id
    WHERE `;
 
-function parseJson(contents) {
+export function parseJson(contents) {
   try {
     return JSON.parse(contents);
   } catch {
@@ -32,7 +33,7 @@ function readActive(directory) {
   } catch (error) {
     return { states, invalid, unavailable: error.code !== 'ENOENT' };
   }
-  for (const name of names.filter(name => /^[a-f0-9]{32}\.json$/.test(name))) {
+  for (const name of names.filter(activeFilename)) {
     const id = name.slice(0, -5);
     let state;
     try {
@@ -50,6 +51,9 @@ function readActive(directory) {
 }
 
 const bare = id => typeof id === 'string' ? id.replace(/^orca_session_id:/, '') : null;
+export const isSessionId = value => typeof value === 'string' &&
+  /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value);
+const activeFilename = name => /^[a-f0-9]{32}\.json$/.test(name);
 
 function dbError(error, label) {
   if (error.code === 'ENOENT') return `${label}不存在。`;
@@ -126,36 +130,102 @@ function readGraph(db, requested, states) {
   return { dispatches: [...rows.values()], sessions, boundaries };
 }
 
-function readChats(db, sessions) {
+function replyRows(rows) {
+  return rows.flatMap(row => {
+    const payload = parseJson(row.payload_json);
+    const blocks = payload?.body?.blocks;
+    if (!Array.isArray(blocks)) return [];
+    const text = blocks.map(block => typeof block?.text === 'string' ? block.text : '').filter(Boolean).join('\n\n');
+    return text.trim() ? [{ at: payload.observedAt, text }] : [];
+  });
+}
+
+const assistantMessages = `
+  FROM journal_items WHERE session_id = ? AND message_role = 'assistant' AND hidden = 0 AND root = 1`;
+const messageOrder = 'ORDER BY sequence, sequence_index, ordinal';
+
+function readChats(db, sessions, includeReplies) {
   const record = db.prepare('SELECT record_json FROM agent_session_records WHERE session_id = ?');
-  const messages = db.prepare(`
-    SELECT payload_json FROM journal_items
-     WHERE session_id = ? AND message_role = 'assistant' AND hidden = 0 AND root = 1
-     ORDER BY sequence, sequence_index, ordinal
-  `);
+  const messages = includeReplies ? db.prepare(`SELECT payload_json ${assistantMessages} ${messageOrder}`) : null;
   const chats = {};
+  const locations = {};
   const replies = {};
   let degraded = false;
   for (const id of sessions) {
     const row = record.get(id);
     const data = row && parseJson(row.record_json);
     if (data) {
-      chats[id] = { name: data.conversationName, provider: data.provider, model: data.options?.model };
+      chats[id] = {
+        name: data.conversationName || data.providerConversationTitle,
+        provider: data.provider,
+        model: data.options?.model,
+      };
+      if (data.location?.workspaceId) locations[id] = data.location;
     } else {
       degraded = true;
     }
-    replies[id] = messages.all(id).flatMap(row => {
-      const payload = parseJson(row.payload_json);
-      const blocks = payload?.body?.blocks;
-      if (!Array.isArray(blocks)) return [];
-      const text = blocks.map(block => typeof block?.text === 'string' ? block.text : '').filter(Boolean).join('\n\n');
-      return text.trim() ? [{ at: payload.observedAt, text }] : [];
-    });
+    if (messages) replies[id] = replyRows(messages.all(id));
   }
-  return { chats, replies, degraded };
+  return { chats, replies, locations, degraded };
 }
 
-function open(filename, label) {
+export function readOrcaReply(window, dbDirectory = defaultDb) {
+  const records = open(join(dbDirectory, 'agent-session-domain.db'), '对话数据库');
+  if (!records.db) return records;
+  try {
+    // The session id uses SQLite's assistant index. Filter its timestamps in
+    // SQLite so replies outside this dispatch are never sent to the worker.
+    const millis = `CASE json_type(payload_json, '$.observedAt')
+      WHEN 'integer' THEN CASE
+        WHEN abs(json_extract(payload_json, '$.observedAt')) < 1e11
+        THEN json_extract(payload_json, '$.observedAt') * 1000
+        ELSE json_extract(payload_json, '$.observedAt') END
+      WHEN 'real' THEN CASE
+        WHEN abs(json_extract(payload_json, '$.observedAt')) < 1e11
+        THEN json_extract(payload_json, '$.observedAt') * 1000
+        ELSE json_extract(payload_json, '$.observedAt') END
+      WHEN 'text' THEN round(unixepoch(json_extract(payload_json, '$.observedAt'), 'subsec') * 1000)
+      END`;
+    const query = records.db.prepare(`
+      SELECT payload_json FROM (
+        SELECT payload_json, sequence, sequence_index, ordinal,
+          CASE WHEN json_valid(payload_json) THEN ${millis} END AS observed
+        ${assistantMessages}
+      ) WHERE observed >= ? AND observed < ? ${messageOrder}
+    `);
+    const replies = replyRows(query.all(window.session, window.start, Number.isFinite(window.until) ? window.until : Number.MAX_SAFE_INTEGER));
+    return { text: lastReply(replies, window) };
+  } catch (error) {
+    return { error: dbError(error, '对话数据库') };
+  } finally {
+    records.db.close();
+  }
+}
+
+function fileStamp(filename) {
+  try {
+    const info = statSync(filename, { bigint: true });
+    return `${info.ino}:${info.size}:${info.mtimeNs}:${info.ctimeNs}`;
+  } catch (error) {
+    return error.code ?? 'stat';
+  }
+}
+
+export function orcaDataStamp({ dbDirectory = defaultDb, activeDirectory = defaultActive } = {}) {
+  const files = ['orchestration.db', 'agent-session-domain.db'].flatMap(name => [
+    fileStamp(join(dbDirectory, name)), fileStamp(join(dbDirectory, name + '-wal')),
+  ]);
+  let active;
+  try {
+    active = readdirSync(activeDirectory).filter(activeFilename).sort()
+      .map(name => [name, fileStamp(join(activeDirectory, name))]);
+  } catch (error) {
+    active = error.code ?? 'readdir';
+  }
+  return JSON.stringify([files, active]);
+}
+
+export function open(filename, label) {
   try {
     return { db: new DatabaseSync(filename, { readOnly: true }) };
   } catch (error) {
@@ -169,7 +239,7 @@ function open(filename, label) {
   }
 }
 
-export function readOrca(input, { dbDirectory = defaultDb, activeDirectory = defaultActive } = {}) {
+export function readOrca(input, { dbDirectory = defaultDb, activeDirectory = defaultActive, includeReplies = true } = {}) {
   const prefix = bare(input)?.trim().toLowerCase();
   if (!prefix || !/^[a-f0-9-]+$/.test(prefix)) return { error: '请输入 Orca 对话编号或编号开头。' };
 
@@ -183,16 +253,19 @@ export function readOrca(input, { dbDirectory = defaultDb, activeDirectory = def
   if (active.unavailable) warnings.push('当前流程状态目录无法读取，按派工记录显示。');
 
   try {
-    let ids;
-    try {
-      ids = discoverIds(prefix, active.states, orchestration.db, records.db);
-    } catch (error) {
-      ids = discoverIds(prefix, active.states, orchestration.db);
-      warnings.push(dbError(error, recordsLabel));
+    let requested = prefix;
+    if (!isSessionId(prefix)) {
+      let ids;
+      try {
+        ids = discoverIds(prefix, active.states, orchestration.db, records.db);
+      } catch (error) {
+        ids = discoverIds(prefix, active.states, orchestration.db);
+        warnings.push(dbError(error, recordsLabel));
+      }
+      if (ids.length > 1 && !ids.includes(prefix)) return { error: '找到多个对话，请多输入几位编号。' };
+      requested = ids.includes(prefix) ? prefix : ids[0];
+      if (!requested) return { error: records.error ? `无法确认这个对话。${records.error}` : '找不到这个对话。' };
     }
-    if (ids.length > 1 && !ids.includes(prefix)) return { error: '找到多个对话，请多输入几位编号。' };
-    const requested = ids.includes(prefix) ? prefix : ids[0];
-    if (!requested) return { error: records.error ? `无法确认这个对话。${records.error}` : '找不到这个对话。' };
 
     const { dispatches, sessions, boundaries } = readGraph(orchestration.db, requested, active.states);
     const relevantRuns = new Set(dispatches.map(row => row.runId));
@@ -203,7 +276,7 @@ export function readOrca(input, { dbDirectory = defaultDb, activeDirectory = def
     let chatData = {};
     if (records.db) {
       try {
-        chatData = readChats(records.db, sessions);
+        chatData = readChats(records.db, sessions, includeReplies);
         if (chatData.degraded) warnings.push('部分对话信息缺失，名称按派工记录显示。');
       } catch (error) {
         warnings.push(dbError(error, recordsLabel));

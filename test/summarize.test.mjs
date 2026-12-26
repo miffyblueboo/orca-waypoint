@@ -52,7 +52,7 @@ test('步骤内先列进行中的对话，同状态按最近派工倒序，对�
   });
   const { conversations } = at(currentRound(data), 'setup');
   assert.deepEqual(conversations.map(chat => [chat.id, chat.number]), [
-    ['demo-env', 4], ['demo-later', 5], ['demo-sol', 2],
+    ['demo-env', 3], ['demo-later', 4], ['demo-sol', 1],
   ]);
   assert.deepEqual(conversations.map(chat => chat.attempts[0].duration), [180_000, 60_000, 120_000]);
   assert.equal(conversations[0].attempts[0].end, null);
@@ -75,6 +75,34 @@ test('测试最后一次失败时整轮和测试均不判为完成', () => {
   assert.equal(at(round, 'test').count, 2);
   assert.equal(at(round, 'test').state, 'incomplete');
   assert.equal(at(round, 'cleanup'), undefined);
+});
+
+test('没完成的派工只展示原因正文，收件指令和未知 JSON 保留回复原文入口', () => {
+  const data = example();
+  const dispatch = data.dispatches.find(row => row.id === 'demo-04');
+  const reply = data.replies['demo-terra'][0].text;
+  const report = body => JSON.stringify({ provenance: 'worker_report', dispatch_id: 'demo-04', body });
+  const explanation = '  共享日历缺少读取权限。\n\n等待测试账号。  ';
+  const cases = [
+    [report(explanation), explanation],
+    [report('已尝试 flow.py collect，仍缺少验收报告。'), '已尝试 flow.py collect，仍缺少验收报告。'],
+    [report('先执行 python3 -B /tmp/workflow/flow.py collect /tmp/run，以核验结果为准。'), null],
+    [report('仅执行 python3 -B /tmp/workflow/flow.py collect /tmp/run token 。尚有同批任务时按 collect 提示处理。'), null],
+    [report('flow.py collect /tmp/run'), null],
+    [report('  '), null],
+    [report(undefined), null],
+    [report({ description: '未知正文格式' }), null],
+    ['没有收到测试账号。', '没有收到测试账号。'],
+    ['{"provenance":"other","body":"内部信息"}', null],
+    ['[{"body":"内部信息"}]', null],
+    ['  {"provenance":"worker_report","body":', null],
+  ];
+  for (const [reason, shown] of cases) {
+    dispatch.reason = reason;
+    const attempt = at(currentRound(data), 'test').conversations[0].attempts[0];
+    assert.equal(attempt.reason, shown, reason);
+    assert.equal(attempt.reply, reply);
+  }
 });
 
 test('同 run 重接合并，同一个对话号码跨步骤保持一致，旧子对话回到所属轮', () => {
@@ -154,4 +182,14 @@ test('同一对话有两个秒级开始时间相同的派工时，只给后一�
   const round = currentRound(data);
   assert.equal(at(round, 'implement').conversations[0].attempts[0].reply, null);
   assert.equal(at(round, 'setup').conversations.find(chat => chat.id === 'demo-sol').attempts[0].reply, '预览环境已启动，可以开始验收。');
+});
+
+
+test('子对话从 01 编号，协调者不占号，跨步骤复用号码', () => {
+  const round = currentRound(example());
+  assert.equal(round.coordinator.number, null);
+  assert.equal(at(round, 'planning').conversations[0].number, null);
+  const numbers = new Set(round.steps.flatMap(step => step.conversations.map(chat => chat.number)).filter(Boolean));
+  assert.deepEqual([...numbers].sort((a, b) => a - b), [1, 2, 3]);
+  assert.equal(Math.max(...numbers), round.conversationCount);
 });

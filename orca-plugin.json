@@ -1,0 +1,30 @@
+{
+  "manifestVersion": 2,
+  "id": "waypoint",
+  "name": "走到哪",
+  "version": "0.1.0",
+  "description": "从当前 Orca 对话查看派工流程和进度。",
+  "author": { "name": "miffyblueboo" },
+  "license": "MIT",
+  "engines": { "orca": ">=1.4.323" },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.mjs",
+  "contributes": {
+    "panels": [
+      {
+        "id": "waypoint",
+        "title": "走到哪",
+        "icon": "flag",
+        "entry": "src/panel.html",
+        "ui": "html",
+        "whenHidden": "close"
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "workspace:write" }
+  ]
+}

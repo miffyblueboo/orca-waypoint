@@ -14,15 +14,15 @@
   --link-default: #aecaff; --done: #83ccaf; --running: #8bbafa; --incomplete: #c4b8a8;
   --waiting: #f6c16d; --sol: #b4adfa; --terra: #7ac7d9; --opus: #e5a283;
   --astra: #b9cfff;
-  --panel: var(--background, var(--panel-default));
-  --surface: var(--card, var(--surface-default));
-  --hover: var(--muted, var(--hover-default));
-  --line: var(--border, var(--border-default));
-  --ink: var(--foreground, var(--text-default));
-  --sub: var(--muted-foreground, var(--muted-default));
-  --link: var(--text-link, var(--link-default));
+  --panel: var(--orca-background, var(--panel-default));
+  --surface: var(--orca-card, var(--surface-default));
+  --hover: var(--orca-muted, var(--hover-default));
+  --line: var(--orca-border, var(--border-default));
+  --ink: var(--orca-foreground, var(--text-default));
+  --sub: var(--orca-muted-foreground, var(--muted-default));
+  --link: var(--link-default);
 }
-:root[data-theme="light"] {
+:root.light, :root[data-theme="light"] {
   color-scheme: light;
   --panel-default: #fafafa; --surface-default: #f1f2f4; --hover-default: #e9eaee;
   --border-default: #d9dce1; --text-default: #1e2228; --muted-default: #626975;
@@ -189,13 +189,80 @@ dialog button { padding: 5px 10px; margin-top: 9px; border-radius: 6px; border: 
 <footer id="foot"></footer>
 <dialog aria-labelledby="dialog-name">
   <strong id="dialog-name"></strong>
-  <p>正式插件里会打开这个对话。</p>
+  <p id="dialog-message"></p>
   <form method="dialog"><button autofocus>关闭</button></form>
 </dialog>
-<script type="application/json" id="data">__PANEL_DATA__</script>
+<script type="application/json" id="data">null</script>
+<script id="refresh">
+'use strict';
+function watchPanel({ visible, request, apply, tick, fail, schedule = setTimeout, cancel = clearTimeout }) {
+  let workspaceId;
+  let revision;
+  let timer;
+  let busy = false;
+  let dirty = false;
+  let generation = 0;
+  let stopped = false;
+  const isVisible = () => !stopped && visible();
+
+  async function refresh() {
+    cancel(timer);
+    if (!isVisible()) return;
+    if (busy) {
+      dirty = true;
+      return;
+    }
+    busy = true;
+    const version = generation;
+    tick();
+    try {
+      const result = await request({ workspaceId: workspaceId ?? null, revision: revision ?? null });
+      if (version === generation && isVisible() && result?.data) {
+        apply(result.data);
+        revision = result.revision;
+      }
+    } catch {
+      if (version === generation && isVisible()) {
+        fail();
+        revision = undefined;
+      }
+    } finally {
+      busy = false;
+      if (isVisible()) {
+        const delay = dirty ? 0 : 850;
+        dirty = false;
+        timer = schedule(refresh, delay);
+      }
+    }
+  }
+
+  return {
+    stop() {
+      stopped = true;
+      cancel(timer);
+    },
+    visibilityChanged() {
+      generation++;
+      if (isVisible()) return refresh();
+      cancel(timer);
+      dirty = false;
+    },
+    workspaceChanged(id) {
+      if (id === workspaceId && id != null) return;
+      workspaceId = id;
+      generation++;
+      void refresh();
+    },
+  };
+}
+</script>
 <script>
 'use strict';
-const data = JSON.parse(document.getElementById('data').textContent);
+const preview = JSON.parse(document.getElementById('data').textContent);
+const bridge = preview ? null : window.orca;
+let data = preview ?? { rounds: [], message: '正在读取当前对话…' };
+let shownRound;
+const loadedReplies = new Map();
 const content = document.getElementById('content');
 const footer = document.getElementById('foot');
 const dialog = document.querySelector('dialog');
@@ -258,14 +325,31 @@ function duration(ms) {
 function reveal(chat) {
   const button = element('button', 'reveal');
   button.type = 'button';
-  const title = '预览打开「' + nameOf(chat) + '」';
+  const title = (bridge ? '定位「' : '预览定位「') + nameOf(chat) + '」';
   button.title = title;
   button.setAttribute('aria-label', title);
   button.append(icon('out'));
   button.disabled = !chat.id;
-  button.addEventListener('click', () => {
-    document.getElementById('dialog-name').textContent = nameOf(chat);
-    dialog.showModal();
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    let result;
+    try {
+      result = bridge ? await bridge.plugin.request('waypoint.reveal', { id: chat.id }) : { state: 'preview' };
+    } catch {
+      result = { state: 'unavailable' };
+    } finally {
+      button.disabled = false;
+    }
+    if (result.state === 'terminal') return;
+    const messages = {
+      workspace: '已切到对话所属工作区，请在标签页里找这个对话。',
+      current: '这个对话在当前工作区，请在标签页里找它。',
+      unavailable: '暂时找不到这个对话所属的工作区。可以在 Orca 的对话记录中查找。',
+      preview: '安装插件后可从这里定位对话。'
+    };
+    document.getElementById('dialog-name').textContent = result.name || chat.name || chat.id;
+    document.getElementById('dialog-message').textContent = messages[result.state];
+    if (!dialog.open) dialog.showModal();
   });
   return button;
 }
@@ -279,55 +363,97 @@ function root(round) {
   card.append(avatar, text, reveal(round.captain));
   return card;
 }
-function attemptRow(attempt) {
+function elapsed(attempt) {
+  const live = attempt.state === 'running' && attempt.end == null && attempt.start != null && !preview;
+  const output = element('span', 'small muted');
+  if (live) output.dataset.started = attempt.start;
+  output.textContent = duration(live ? Math.max(0, Date.now() - attempt.start) : attempt.duration);
+  return output;
+}
+function updateDurations() {
+  const now = Date.now();
+  for (const item of content.querySelectorAll('[data-started]')) {
+    const value = duration(Math.max(0, now - Number(item.dataset.started)));
+    if (item.textContent !== value) item.textContent = value;
+  }
+}
+function detailsKey(item, key, open, settings) {
+  item.dataset.key = key;
+  item.open = settings.get(key) ?? open;
+}
+function attemptRow(attempt, settings) {
   const item = element('li', 'attempt');
   item.append(tag(attempt.state, attempt.status));
-  const timing = [attempt.start == null ? '' : time(attempt.start, hourFormat) + ' 开始', duration(attempt.duration)]
-    .filter(Boolean).join(' · ');
-  if (timing) item.append(element('span', 'small muted', timing));
+  if (attempt.start != null) item.append(element('span', 'small muted', time(attempt.start, hourFormat) + ' 开始 '));
+  if (attempt.duration != null || attempt.state === 'running' && attempt.start != null) item.append(elapsed(attempt));
   if (attempt.reason) item.append(element('p', 'small muted', attempt.reason));
-  if (attempt.reply) {
+  if (attempt.reply || bridge && attempt.start != null) {
     const section = element('details', 'attempt-reply');
+    const key = 'reply:' + attempt.id;
+    detailsKey(section, key, false, settings);
     const summary = element('summary', 'reply-toggle');
     summary.append(icon('arrow', 'arrow'), document.createTextNode('回复原文'));
-    section.append(summary, element('pre', 'reply', attempt.reply));
+    const output = element('pre', 'reply', attempt.reply);
+    section.append(summary, output);
     item.append(section);
+    if (!bridge) return item;
+    let opened = section.open;
+    if (opened) output.textContent = loadedReplies.get(key) ?? '正在读取…';
+    async function load() {
+      output.textContent = '正在读取…';
+      try {
+        const result = await bridge.plugin.request('waypoint.reply', { id: attempt.id });
+        output.textContent = result.error || result.text || '没有留下回复';
+        if (section.isConnected && section.open) loadedReplies.set(key, output.textContent);
+      } catch {
+        output.textContent = '暂时无法读取回复。';
+      }
+    }
+    if (opened && !loadedReplies.has(key)) void load();
+    section.addEventListener('toggle', () => {
+      if (section.open === opened) return;
+      opened = section.open;
+      if (opened) void load();
+      else loadedReplies.delete(key);
+    });
   } else item.append(element('p', 'small muted', '没有留下回复'));
   return item;
 }
-function conversationRow(chat) {
+function conversationRow(chat, stepKey, settings) {
   const row = element('div', 'chat');
   const details = element('details');
+  detailsKey(details, 'chat:' + stepKey + ':' + (chat.id ?? chat.attempts[0].id), false, settings);
   const summary = element('summary');
   const line = element('span', 'chat-title');
   const latest = chat.attempts.at(-1);
   line.append(
     icon('arrow', 'arrow'),
     element('b', 'actor-' + chat.actor.toLowerCase().replace(/[^a-z]/g, ''), chat.actor),
-    element('span', 'small muted', chat.number ? '对话 ' + String(chat.number).padStart(2, '0') : '对话编号缺失'),
+    element('span', 'small muted', chat.number ? '对话 ' + String(chat.number).padStart(2, '0') : chat.id ? '协调对话' : '对话编号缺失'),
     tag(latest.state, latest.status)
   );
   summary.append(line);
   if (chat.model) summary.append(element('div', 'model muted', chat.model));
   const meta = element('div', 'chat-meta');
-  for (const part of [count(chat.attempts.length), time(latest.start), duration(latest.duration)].filter(Boolean)) {
+  for (const part of [count(chat.attempts.length), time(latest.start)].filter(Boolean)) {
     meta.append(element('span', 'small muted', part));
   }
+  if (latest.duration != null || latest.state === 'running' && latest.start != null) meta.append(elapsed(latest));
   if (chat.viewed) meta.append(element('span', 'small viewed', '你正在看这个'));
   if (meta.childNodes.length) summary.append(meta);
   const attempts = element('ol', 'attempts');
-  for (const attempt of chat.attempts) attempts.append(attemptRow(attempt));
+  for (const attempt of chat.attempts) attempts.append(attemptRow(attempt, settings));
   details.append(summary, attempts);
   row.append(details, reveal(chat));
   return row;
 }
-function stepRow(step) {
+function stepRow(step, settings) {
   const item = element('li', 'step ' + step.state + (step.current ? ' current' : ''));
   const marker = element('span', 'step-mark');
   marker.append(icon(step.state));
   const hasChats = step.conversations.length > 0;
   const box = element(hasChats ? 'details' : 'div', 'step-content');
-  if (hasChats) box.open = !!step.current;
+  if (hasChats) detailsKey(box, 'step:' + step.key, !!step.current, settings);
   const summary = element(hasChats ? 'summary' : 'div', 'step-row');
   if (step.current) summary.setAttribute('aria-current', 'step');
   const label = element('span', 'step-label');
@@ -344,15 +470,15 @@ function stepRow(step) {
   box.append(summary);
   if (hasChats) {
     const chats = element('div', 'chat-list');
-    for (const chat of step.conversations) chats.append(conversationRow(chat));
+    for (const chat of step.conversations) chats.append(conversationRow(chat, step.key, settings));
     box.append(chats);
   }
   item.append(marker, box);
   return item;
 }
-function history(label, rounds, isOpen = false) {
+function history(label, rounds, key, settings) {
   const item = element('details', 'history');
-  item.open = isOpen;
+  detailsKey(item, key, false, settings);
   const heading = element('summary', '');
   heading.append(element('span', '', label), icon('arrow', 'arrow'));
   item.append(heading);
@@ -366,7 +492,8 @@ function history(label, rounds, isOpen = false) {
   }
   return item;
 }
-function render(id, focus = false) {
+function render(id, focus = false, settings = new Map()) {
+  shownRound = id;
   const round = data.rounds.find(item => item.id === id);
   content.replaceChildren();
   footer.replaceChildren();
@@ -394,10 +521,10 @@ function render(id, focus = false) {
     content.append(hero);
     content.append(root(round));
     const timeline = element('ol', 'timeline');
-    for (const step of round.steps) timeline.append(stepRow(step));
+    for (const step of round.steps) timeline.append(stepRow(step, settings));
     content.append(timeline);
-    if (previous.length) content.append(history('之前 ' + previous.length + ' 轮', previous));
-    if (newer.length) content.append(history(newer.length === 1 ? '最新一轮' : '之后 ' + newer.length + ' 轮', newer));
+    if (previous.length) content.append(history('之前 ' + previous.length + ' 轮', previous, 'previous', settings));
+    if (newer.length) content.append(history(newer.length === 1 ? '最新一轮' : '之后 ' + newer.length + ' 轮', newer, 'newer', settings));
     footer.append(
       tag(round.action ? 'waiting' : round.state === 'unknown' ? 'unknown' : 'done',
         round.action ? '需要你回复' : round.state === 'unknown' ? '是否需回复待确认' : '无需你处理'),
@@ -426,9 +553,48 @@ function render(id, focus = false) {
   }
 }
 
+function replaceData(next) {
+  if (!next.rounds.length && !data.rounds.length && next.message === data.message &&
+      JSON.stringify(next.warnings) === JSON.stringify(data.warnings)) return;
+  const sameView = data.requested && data.requested === next.requested && data.selected === next.selected;
+  const id = sameView && next.rounds.some(round => round.id === shownRound) ? shownRound : next.selected;
+  const settings = new Map();
+  const main = content.parentElement;
+  const top = sameView ? main.scrollTop : 0;
+  if (sameView) {
+    for (const item of content.querySelectorAll('details[data-key]')) settings.set(item.dataset.key, item.open);
+    const current = next.rounds.find(round => round.id === id)?.steps.find(step => step.current)?.key;
+    const previous = data.rounds.find(round => round.id === id)?.steps.find(step => step.current)?.key;
+    if (current && current !== previous) settings.delete('step:' + current);
+  } else {
+    loadedReplies.clear();
+  }
+  data = next;
+  render(id, false, settings);
+  main.scrollTop = top;
+}
+
 document.getElementById('header-icon').append(icon('tree'));
 document.getElementById('sample').hidden = !data.simulated;
+if (!bridge && !preview) data.message = '无法连接 Orca 插件服务。';
 render(data.selected);
+if (bridge) {
+  const refresh = watchPanel({
+    visible: () => !document.hidden,
+    request: input => bridge.plugin.request('waypoint.snapshot', input, { timeoutMs: 5000 }),
+    apply: replaceData,
+    tick: updateDurations,
+    fail: () => {
+      if (data.rounds.length || data.message !== '暂时无法读取派工流程。') {
+        replaceData({ rounds: [], message: '暂时无法读取派工流程。' });
+      }
+    },
+  });
+  document.addEventListener('visibilitychange', refresh.visibilityChanged);
+  window.addEventListener('pagehide', refresh.stop);
+  bridge.on('workspace.changed', ({ context }) => refresh.workspaceChanged(context?.workspaceId));
+  refresh.visibilityChanged();
+}
 </script>
 </body>
 </html>

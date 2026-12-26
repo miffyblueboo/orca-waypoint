@@ -28,7 +28,7 @@ function preview() {
   const template = readFileSync(new URL('./src/panel.html', import.meta.url), 'utf8');
   // Escaping < prevents any reply or name from ending the inert JSON script node.
   const json = JSON.stringify(data).replaceAll('<', '\\u003c');
-  const html = template.replace('__THEME__', values.theme).replace('__PANEL_DATA__', () => json);
+  const html = template.replace('__THEME__', values.theme).replace('id="data">null</script>', () => 'id="data">' + json + '</script>');
   const output = new URL('./预览/', import.meta.url);
   mkdirSync(output, { recursive: true });
   const filename = join(decodeURIComponent(output.pathname), `${name}-${values.theme}.html`);
