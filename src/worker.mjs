@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
+import { createClickTab } from './click-tab.mjs';
 import { findSessionTab, matchWorkspace, profileWorkspaceId, readCurrentSession, sessionId } from './current-session.mjs';
 import { orcaDataStamp, readOrca, readOrcaReply } from './read-orca.mjs';
 import { summarize } from './summarize.mjs';
@@ -32,47 +34,84 @@ export function snapshotReader({ current = readCurrentSession, stamp = orcaDataS
   return { snapshot, window: id => last?.windows.get(id), location: id => last?.locations[id] };
 }
 
-async function reveal(host, id, location, targetTab) {
+async function reveal(host, id, location, targetTab, clickTab, wait, signal) {
   const failure = { state: 'unavailable' };
   if (!id) return failure;
   const tab = targetTab(id, bareWorkspace(location?.workspaceId));
   const target = tab.workspaceId ? { ...location, workspaceId: tab.workspaceId } : location;
-  const result = state => ({ state, ...(tab.name ? { name: tab.name } : {}) });
+  let name = tab.name;
+  const result = state => ({ state, ...(name ? { name } : {}) });
+  const call = async (method, input) => {
+    signal.throwIfAborted();
+    return host.call(method, input, { signal });
+  };
 
   let workspace;
   try {
-    const { workspaces } = await host.call('workspace.list');
+    const { workspaces } = await call('workspace.list');
     workspace = matchWorkspace(target, workspaces);
   } catch {
     // The current workspace can still supply a terminal when listing fails.
   }
   try {
     const query = workspace ? { workspaceId: workspace.id } : undefined;
-    const { agents } = await host.call('agents.list', query);
+    const { agents } = await call('agents.list', query);
     const agent = agents.find(item => item.terminalId && sessionId(item.sessionId) === id);
-    if (agent) {
-      const focused = await host.call('terminal.focus', { terminalId: agent.terminalId });
+    if (agent && !signal?.aborted) {
+      const focused = await call('terminal.focus', { terminalId: agent.terminalId });
       if (focused.focused) return result('terminal');
     }
   } catch {
     // A structured conversation or a stale terminal can still use workspace.open.
   }
+  if (tab.state === 'closed') return result('closed');
+  if (tab.state === 'profile-error') return result('profile-error');
+  if (tab.state !== 'open') return result('not-found');
   if (!workspace) return result('unavailable');
+
+  const workspaceIds = new Set([workspace.id, profileWorkspaceId(workspace), tab.workspaceId].map(bareWorkspace));
+  const verifyWorkspace = async () => {
+    const context = await call('workspace.readContext').catch(() => null);
+    return !signal?.aborted && !!context?.workspaceId && workspaceIds.has(bareWorkspace(context.workspaceId));
+  };
   try {
-    const context = await host.call('workspace.readContext');
-    const alreadyHere = context?.workspaceId && (
-      context.workspaceId === workspace.id || bareWorkspace(context.workspaceId) === bareWorkspace(target.workspaceId)
-    );
-    if (alreadyHere) return result('current');
-    const opened = await host.call('workspace.open', { workspaceId: workspace.id });
-    return result(opened.opened ? 'workspace' : 'unavailable');
+    if (!await verifyWorkspace()) {
+      if (signal?.aborted) return result('not-found');
+      const opened = await call('workspace.open', { workspaceId: workspace.id });
+      if (!opened.opened) return result('unavailable');
+      let arrived = await verifyWorkspace();
+      for (let attempt = 0; !arrived && !signal?.aborted && attempt < 10; attempt++) {
+        await wait(200);
+        arrived = await verifyWorkspace();
+      }
+      if (!arrived) return result('unavailable');
+      // The workspace context can update before the window renders its tab bar.
+      await wait(400);
+      if (!await verifyWorkspace()) return result('not-found');
+    }
+
+    const refresh = () => {
+      const updated = targetTab(id, tab.workspaceId);
+      if (updated.state === 'open' && updated.workspaceId !== tab.workspaceId) return { state: 'ambiguous' };
+      name = updated.name || name;
+      return updated;
+    };
+    const clicked = await clickTab(tab, refresh, verifyWorkspace, {
+      isTargetActive: () => readCurrentSession(tab.workspaceId ?? profileWorkspaceId(workspace)).id === id,
+      signal,
+    });
+    return result(clicked.state);
   } catch {
-    return result('unavailable');
+    return result('not-found');
   }
 }
 
-export default function activate(orca, { reader = snapshotReader(), reply = readOrcaReply, targetTab = findSessionTab } = {}) {
+export default function activate(orca, {
+  reader = snapshotReader(), reply = readOrcaReply, targetTab = findSessionTab, wait = delay,
+  clickTab = createClickTab({ wait }),
+} = {}) {
   let mapped;
+  let revealing = false;
   orca.panels.handle('waypoint.snapshot', async (input, { signal }) => {
     let workspaceId = input?.workspaceId;
     if (typeof workspaceId !== 'string') {
@@ -101,12 +140,20 @@ export default function activate(orca, { reader = snapshotReader(), reply = read
     if (signal.aborted) return null;
     return reader.snapshot(workspaceId, input?.revision);
   });
-  orca.panels.handle('waypoint.reply', ({ id }) => {
-    const window = reader.window(id);
+  orca.panels.handle('waypoint.reply', input => {
+    const window = reader.window(input?.id);
     return window ? reply(window) : { text: null };
   });
-  orca.panels.handle('waypoint.reveal', ({ id }) => {
-    const session = sessionId(id);
-    return reveal(orca.host, session, reader.location(session), targetTab);
+  orca.panels.handle('waypoint.reveal', async (input, { signal } = {}) => {
+    if (revealing) return { state: 'busy' };
+    const session = sessionId(input?.id);
+    const deadline = AbortSignal.timeout(17000);
+    const bounded = signal ? AbortSignal.any([signal, deadline]) : deadline;
+    revealing = true;
+    try {
+      return await reveal(orca.host, session, reader.location(session), targetTab, clickTab, wait, bounded);
+    } finally {
+      revealing = false;
+    }
   });
 }

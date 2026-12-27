@@ -12,7 +12,7 @@ const dispatchColumns = `
          d.creator_orca_session_id AS creator, d.assignee_orca_session_id AS session,
          d.status, d.dispatched_at AS start, d.created_at AS created,
          d.completed_at AS end, coalesce(d.last_failure, d.termination_reason) AS reason,
-         coalesce(t.task_title, t.display_name) AS title, t.spec
+         coalesce(t.task_title, t.display_name) AS title, t.run_id AS orcaRunId, t.spec
     FROM dispatch_contexts d LEFT JOIN tasks t ON t.id = d.task_id
    WHERE `;
 

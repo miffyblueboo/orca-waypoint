@@ -69,7 +69,8 @@ svg { width: 17px; height: 17px; vertical-align: middle; flex: none; }
 .running { --tone: var(--running); }
 .incomplete { --tone: var(--incomplete); }
 .waiting { --tone: var(--waiting); }
-.unknown, .upcoming { --tone: var(--sub); }
+.paused, .stopped, .handling { --tone: var(--incomplete); }
+.unknown, .upcoming, .skipped, .quiet { --tone: var(--sub); }
 .hero { padding: 19px 0 17px; }
 .hero-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 11px; margin-bottom: 7px; }
 .hero p { margin-top: 7px; color: var(--sub); }
@@ -120,10 +121,58 @@ svg { width: 17px; height: 17px; vertical-align: middle; flex: none; }
 .step-label { display: flex; align-items: baseline; gap: 0 8px; flex-wrap: wrap; min-width: 0; }
 .step-label strong { overflow-wrap: anywhere; min-width: 0; font-size: 15px; font-weight: 630; }
 .step-label > span { overflow-wrap: anywhere; }
-.step.upcoming .step-label { color: var(--sub); }
+.step.upcoming .step-label, .step.skipped .step-label { color: var(--sub); }
 .step.current .step-row {
   background: color-mix(in srgb, var(--tone) 10%, var(--panel));
   box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--tone) 30%, var(--line));
+}
+.round-running .step.current.running .step-row {
+  position: relative;
+  background: linear-gradient(180deg, color-mix(in srgb, var(--running) 17%, var(--panel)), var(--panel) 90%);
+}
+.running-track { stroke: color-mix(in srgb, var(--running) 37%, transparent); }
+.running-dot { fill: currentColor; stroke: none; }
+.running-arc { transform-origin: center; transform-box: view-box; }
+.running-flow, .running-sweep { display: none; }
+@media (prefers-reduced-motion: no-preference) {
+  .round-running .tag.running > svg > .running-arc,
+  .round-running .step.current.running > .step-mark .running-arc {
+    animation: waypoint-arc 1.9s linear infinite;
+  }
+  .round-running .step.current.running > .step-mark { z-index: 1; }
+  .round-running .step.current.running > .running-flow,
+  .round-running .step.current.running .step-row > .running-sweep {
+    display: block; position: absolute; overflow: hidden; pointer-events: none;
+  }
+  .round-running .step.current.running > .running-flow {
+    /* The rail is centered 8.5px from the row edge. Stop beneath the node. */
+    top: -10px; left: 7px; width: 3px; height: 34px;
+  }
+  .round-running .step.current.running:first-child > .running-flow { top: 0; height: 24px; }
+  .running-flow::before {
+    content: ""; position: absolute; inset: 0 0 auto;
+    height: 28px; border-radius: 999px;
+    background: linear-gradient(180deg, transparent, var(--running) 60%, transparent);
+    animation: waypoint-drop 2.2s ease-in-out infinite;
+  }
+  .round-running .step.current.running .step-row > .running-sweep { inset: 0; border-radius: inherit; }
+  .running-sweep::before {
+    content: ""; position: absolute; inset: 0 0 auto;
+    height: 2px;
+    background: linear-gradient(90deg, transparent 26%, var(--running) 50%, transparent 74%);
+    animation: waypoint-sweep 2.4s ease-in-out infinite;
+  }
+}
+@keyframes waypoint-arc { to { transform: rotate(1turn); } }
+@keyframes waypoint-drop {
+  0% { transform: translateY(-22px); opacity: 0; }
+  26%, 72% { opacity: .96; }
+  100% { transform: translateY(27px); opacity: 0; }
+}
+@keyframes waypoint-sweep {
+  0% { transform: translateX(-76%); opacity: 0; }
+  24%, 76% { opacity: .82; }
+  100% { transform: translateX(76%); opacity: 0; }
 }
 .current-label { grid-column: 1 / -1; color: var(--tone); }
 .arrow { color: var(--sub); width: 14px; height: 14px; transition: rotate .1s; }
@@ -262,7 +311,8 @@ const preview = JSON.parse(document.getElementById('data').textContent);
 const bridge = preview ? null : window.orca;
 let data = preview ?? { rounds: [], message: '正在读取当前对话…' };
 let shownRound;
-const loadedReplies = new Map();
+const views = new Map();
+const selections = new Map();
 const content = document.getElementById('content');
 const footer = document.getElementById('foot');
 const dialog = document.querySelector('dialog');
@@ -270,15 +320,22 @@ const paths = {
   tree: 'M6 4v11a4 4 0 0 0 4 4h4m-8-9h8m0-3h6v6h-6zm0 9h6v6h-6z',
   chat: 'M7 4h11a3 3 0 0 1 3 3v8a3 3 0 0 1-3 3h-8l-6 3v-3.7A3 3 0 0 1 3 15V8a4 4 0 0 1 4-4Zm.5 5h9m-9 4h6',
   done: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-13 0 2.6 2.7L16.5 9',
-  running: 'M12 3a9 9 0 1 1-9 9m1.2-4.5.1-.1m3.3-3.2.1-.1m6.7 7.9a2.4 2.4 0 1 1-4.8 0 2.4 2.4 0 0 1 4.8 0',
   waiting: 'M8 19 4 22V6a2 2 0 0 1 2-2h12a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2Zm4-11v4m0 3v.1',
   incomplete: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-12.5 0h7',
+  skipped: 'm5 6 6 6-6 6m8-12 6 6-6 6',
+  stopped: 'M6 6h12v12H6z',
+  paused: 'M8 6v12m8-12v12',
+  handling: 'M12 3 2.7 20h18.6L12 3Zm0 6v4m0 3v.1',
+  quiet: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9-5v5l3 2',
   unknown: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0ZM10 9a2 2 0 1 1 3 1.8c-.7.4-1 1.1-1 1.8m0 2.7v.1',
   upcoming: 'M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z',
   arrow: 'm9 6 6 6-6 6',
   out: 'M6 18 18 6M7 6h11v11'
 };
-const statusNames = { done: '已结束', running: '进行中', waiting: '需要回复', incomplete: '已结束', unknown: '进度待确认' };
+const statusNames = {
+  done: '已结束', running: '进行中', waiting: '需要回复', incomplete: '已结束', unknown: '进度待确认',
+  stopped: '已停下', paused: '已暂停', handling: '遇到问题',
+};
 const dateFormat = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 const hourFormat = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
@@ -299,6 +356,22 @@ function icon(name, className) {
   svg.setAttribute('stroke-linejoin', 'round');
   svg.setAttribute('aria-hidden', 'true');
   if (className) svg.setAttribute('class', className);
+  if (name === 'running') {
+    const track = document.createElementNS(ns, 'circle');
+    const dot = document.createElementNS(ns, 'circle');
+    for (const [node, radius, kind] of [[track, 9, 'running-track'], [dot, 2.6, 'running-dot']]) {
+      node.setAttribute('cx', '12');
+      node.setAttribute('cy', '12');
+      node.setAttribute('r', radius);
+      node.setAttribute('class', kind);
+    }
+    const arc = document.createElementNS(ns, 'path');
+    arc.setAttribute('class', 'running-arc');
+    arc.setAttribute('d', 'M12 3a9 9 0 0 1 8.4 12.2');
+    arc.setAttribute('stroke-width', '2.25');
+    svg.append(track, arc, dot);
+    return svg;
+  }
   const path = document.createElementNS(ns, 'path');
   path.setAttribute('d', paths[name]);
   svg.append(path);
@@ -325,7 +398,7 @@ function duration(ms) {
 function reveal(chat) {
   const button = element('button', 'reveal');
   button.type = 'button';
-  const title = (bridge ? '定位「' : '预览定位「') + nameOf(chat) + '」';
+  const title = (bridge ? '打开「' : '预览打开「') + nameOf(chat) + '」';
   button.title = title;
   button.setAttribute('aria-label', title);
   button.append(icon('out'));
@@ -334,21 +407,24 @@ function reveal(chat) {
     button.disabled = true;
     let result;
     try {
-      result = bridge ? await bridge.plugin.request('waypoint.reveal', { id: chat.id }) : { state: 'preview' };
+      result = bridge ? await bridge.plugin.request('waypoint.reveal', { id: chat.id }, { timeoutMs: 20000 }) : { state: 'preview' };
     } catch {
       result = { state: 'unavailable' };
     } finally {
       button.disabled = false;
     }
-    if (result.state === 'terminal') return;
+    if (['terminal', 'opened', 'busy'].includes(result.state)) return;
     const messages = {
-      workspace: '已切到对话所属工作区，请在标签页里找这个对话。',
-      current: '这个对话在当前工作区，请在标签页里找它。',
+      closed: '这个对话的标签页已关闭。可以在 Orca 的对话记录中打开。',
+      permission: '请在 macOS 系统设置的「隐私与安全性 → 辅助功能」中允许 Orca Computer Use，再试一次。',
+      'not-found': '没在 Orca 窗口里找到能确认的对话标签。请检查标签栏后再试。',
+      unconfirmed: '暂时无法确认 Orca 已切换到这个对话。请检查当前标签，或手动打开这个对话。',
+      'profile-error': '暂时无法读取 Orca 的标签状态。请稍后再试。',
       unavailable: '暂时找不到这个对话所属的工作区。可以在 Orca 的对话记录中查找。',
-      preview: '安装插件后可从这里定位对话。'
+      preview: '安装插件后可从这里打开对话。'
     };
-    document.getElementById('dialog-name').textContent = result.name || chat.name || chat.id;
-    document.getElementById('dialog-message').textContent = messages[result.state];
+    document.getElementById('dialog-name').textContent = result.name || nameOf(chat);
+    document.getElementById('dialog-message').textContent = messages[result.state] || messages['not-found'];
     if (!dialog.open) dialog.showModal();
   });
   return button;
@@ -363,10 +439,10 @@ function root(round) {
   card.append(avatar, text, reveal(round.captain));
   return card;
 }
-function elapsed(attempt) {
+function elapsed(attempt, animate) {
   const live = attempt.state === 'running' && attempt.end == null && attempt.start != null && !preview;
   const output = element('span', 'small muted');
-  if (live) output.dataset.started = attempt.start;
+  if (live && animate) output.dataset.started = attempt.start;
   output.textContent = duration(live ? Math.max(0, Date.now() - attempt.start) : attempt.duration);
   return output;
 }
@@ -381,48 +457,71 @@ function detailsKey(item, key, open, settings) {
   item.dataset.key = key;
   item.open = settings.get(key) ?? open;
 }
-function attemptRow(attempt, settings) {
+const visibleState = (state, animate) => state === 'running' && !animate ? 'quiet' : state;
+
+function attemptRow(attempt, view, animate) {
   const item = element('li', 'attempt');
-  item.append(tag(attempt.state, attempt.status));
+  item.append(tag(visibleState(attempt.state, animate), attempt.status));
   if (attempt.start != null) item.append(element('span', 'small muted', time(attempt.start, hourFormat) + ' 开始 '));
-  if (attempt.duration != null || attempt.state === 'running' && attempt.start != null) item.append(elapsed(attempt));
+  if (attempt.duration != null || attempt.state === 'running' && attempt.start != null) item.append(elapsed(attempt, animate));
   if (attempt.reason) item.append(element('p', 'small muted', attempt.reason));
   if (attempt.reply || bridge && attempt.start != null) {
     const section = element('details', 'attempt-reply');
     const key = 'reply:' + attempt.id;
-    detailsKey(section, key, false, settings);
+    detailsKey(section, key, false, view.settings);
     const summary = element('summary', 'reply-toggle');
     summary.append(icon('arrow', 'arrow'), document.createTextNode('回复原文'));
     const output = element('pre', 'reply', attempt.reply);
     section.append(summary, output);
     item.append(section);
     if (!bridge) return item;
+    const replies = view.replies;
     let opened = section.open;
-    if (opened) output.textContent = loadedReplies.get(key) ?? '正在读取…';
     async function load() {
-      output.textContent = '正在读取…';
-      try {
-        const result = await bridge.plugin.request('waypoint.reply', { id: attempt.id });
-        output.textContent = result.error || result.text || '没有留下回复';
-        if (section.isConnected && section.open) loadedReplies.set(key, output.textContent);
-      } catch {
-        output.textContent = '暂时无法读取回复。';
+      let entry = replies.get(key);
+      if (!entry) {
+        entry = {};
+        replies.set(key, entry);
+        entry.pending = (async () => {
+          let failed;
+          try {
+            const result = await bridge.plugin.request('waypoint.reply', { id: attempt.id });
+            failed = Boolean(result.error);
+            entry.text = result.error || result.text || '没有留下回复';
+          } catch {
+            failed = true;
+            entry.text = '暂时无法读取回复。';
+          }
+          if (failed && replies.get(key) === entry) replies.delete(key);
+        })();
+      }
+      if (entry.text == null) {
+        output.textContent = '正在读取…';
+        await entry.pending;
+      }
+      if (section.isConnected && section.open) output.textContent = entry.text;
+    }
+    if (opened) {
+      const cached = replies.get(key)?.text;
+      if (cached != null) output.textContent = cached;
+      else {
+        output.textContent = '正在读取…';
+        void load();
       }
     }
-    if (opened && !loadedReplies.has(key)) void load();
     section.addEventListener('toggle', () => {
       if (section.open === opened) return;
       opened = section.open;
       if (opened) void load();
-      else loadedReplies.delete(key);
+      else if (section.isConnected) replies.delete(key);
     });
   } else item.append(element('p', 'small muted', '没有留下回复'));
   return item;
 }
-function conversationRow(chat, stepKey, settings) {
+function conversationRow(chat, stepKey, view, animate) {
   const row = element('div', 'chat');
   const details = element('details');
-  detailsKey(details, 'chat:' + stepKey + ':' + (chat.id ?? chat.attempts[0].id), false, settings);
+  detailsKey(details, 'chat:' + stepKey + ':' + (chat.id ?? chat.attempts[0].id), false, view.settings);
   const summary = element('summary');
   const line = element('span', 'chat-title');
   const latest = chat.attempts.at(-1);
@@ -430,7 +529,7 @@ function conversationRow(chat, stepKey, settings) {
     icon('arrow', 'arrow'),
     element('b', 'actor-' + chat.actor.toLowerCase().replace(/[^a-z]/g, ''), chat.actor),
     element('span', 'small muted', chat.number ? '对话 ' + String(chat.number).padStart(2, '0') : chat.id ? '协调对话' : '对话编号缺失'),
-    tag(latest.state, latest.status)
+    tag(visibleState(latest.state, animate), latest.status)
   );
   summary.append(line);
   if (chat.model) summary.append(element('div', 'model muted', chat.model));
@@ -438,39 +537,51 @@ function conversationRow(chat, stepKey, settings) {
   for (const part of [count(chat.attempts.length), time(latest.start)].filter(Boolean)) {
     meta.append(element('span', 'small muted', part));
   }
-  if (latest.duration != null || latest.state === 'running' && latest.start != null) meta.append(elapsed(latest));
+  if (latest.duration != null || latest.state === 'running' && latest.start != null) meta.append(elapsed(latest, animate));
   if (chat.viewed) meta.append(element('span', 'small viewed', '你正在看这个'));
   if (meta.childNodes.length) summary.append(meta);
   const attempts = element('ol', 'attempts');
-  for (const attempt of chat.attempts) attempts.append(attemptRow(attempt, settings));
+  for (const attempt of chat.attempts) attempts.append(attemptRow(attempt, view, animate));
   details.append(summary, attempts);
   row.append(details, reveal(chat));
   return row;
 }
-function stepRow(step, settings) {
-  const item = element('li', 'step ' + step.state + (step.current ? ' current' : ''));
+function stepRow(step, view, animate) {
+  const state = visibleState(step.state, animate);
+  const item = element('li', 'step ' + state + (step.current ? ' current' : ''));
+  const active = animate && step.current && step.state === 'running';
   const marker = element('span', 'step-mark');
-  marker.append(icon(step.state));
+  marker.append(icon(state));
   const hasChats = step.conversations.length > 0;
   const box = element(hasChats ? 'details' : 'div', 'step-content');
-  if (hasChats) detailsKey(box, 'step:' + step.key, !!step.current, settings);
+  if (hasChats) detailsKey(box, 'step:' + step.key, !!step.current, view.settings);
   const summary = element(hasChats ? 'summary' : 'div', 'step-row');
   if (step.current) summary.setAttribute('aria-current', 'step');
   const label = element('span', 'step-label');
-  label.append(element('strong', '', step.label));
+  const name = element('strong', '', step.label);
+  if (step.title) name.title = step.title;
+  label.append(name);
   if (step.actors.length) label.append(element('span', 'muted', step.actors.join('、')));
-  if (!step.current && ['incomplete', 'running', 'unknown'].includes(step.state)) {
-    label.append(element('span', 'tag ' + step.state, step.status));
+  if (!step.current && ['incomplete', 'running', 'unknown', 'skipped'].includes(step.state)) {
+    label.append(element('span', 'tag ' + state, step.status));
   }
   if (step.state === 'done') label.append(element('span', 'sr-only', '完成'));
   if (step.conversations.some(chat => chat.viewed)) label.append(element('span', 'small viewed', '你正在看这个'));
   summary.append(label, element('span', 'count', count(step.count)));
   if (hasChats) summary.append(icon('arrow', 'arrow'));
-  if (step.current) summary.append(element('span', 'small current-label', '现在在这一步'));
+  if (step.current) summary.append(element('span', 'small current-label', animate ? '现在在这一步' : '停在这一步'));
+  if (active) {
+    const flow = element('span', 'running-flow');
+    const sweep = element('span', 'running-sweep');
+    flow.setAttribute('aria-hidden', 'true');
+    sweep.setAttribute('aria-hidden', 'true');
+    item.append(flow);
+    summary.append(sweep);
+  }
   box.append(summary);
   if (hasChats) {
     const chats = element('div', 'chat-list');
-    for (const chat of step.conversations) chats.append(conversationRow(chat, step.key, settings));
+    for (const chat of step.conversations) chats.append(conversationRow(chat, step.key, view, animate));
     box.append(chats);
   }
   item.append(marker, box);
@@ -487,20 +598,69 @@ function history(label, rounds, key, settings) {
     button.type = 'button';
     button.append(element('span', '', '第 ' + round.number + ' 轮 · ' + round.title),
       element('span', 'muted', time(round.startedAt)));
-    button.addEventListener('click', () => render(round.id, true));
+    button.addEventListener('click', () => {
+      rememberView();
+      render(round.id, true);
+    });
     item.append(button);
   }
   return item;
 }
-function render(id, focus = false, settings = new Map()) {
+function syncStatusMotion() {
+  // Fresh CSS animations use the same document clock as existing icons.
+  for (const animation of document.getAnimations()) {
+    if (animation.animationName?.startsWith('waypoint-') && animation.startTime !== 0) animation.startTime = 0;
+  }
+}
+function viewFor(requested, id) {
+  const key = JSON.stringify([requested, id]);
+  if (!views.has(key)) views.set(key, { settings: new Map(), replies: new Map(), scrollTop: 0 });
+  return views.get(key);
+}
+
+function rememberView() {
+  if (!data.requested || !shownRound) return;
+  const view = viewFor(data.requested, shownRound);
+  const main = content.parentElement;
+  view.scrollTop = main.scrollTop;
+  const viewport = main.getBoundingClientRect();
+  view.anchor = null;
+  for (const item of content.querySelectorAll('details[data-key]')) {
+    view.settings.set(item.dataset.key, item.open);
+    if (!view.scrollTop || view.anchor) continue;
+    const summary = item.firstElementChild;
+    const bounds = summary.getBoundingClientRect();
+    if (bounds.height && bounds.bottom > viewport.top && bounds.top < viewport.bottom) {
+      view.anchor = { key: item.dataset.key, offset: bounds.top - viewport.top };
+    }
+  }
+}
+
+function restoreScroll(view) {
+  const main = content.parentElement;
+  main.scrollTop = view?.scrollTop ?? 0;
+  if (!view?.anchor) return;
+  const item = [...content.querySelectorAll('details[data-key]')].find(item => item.dataset.key === view.anchor.key);
+  const bounds = item?.firstElementChild.getBoundingClientRect();
+  if (bounds?.height) main.scrollTop += bounds.top - main.getBoundingClientRect().top - view.anchor.offset;
+}
+
+function render(id, focus = false) {
   shownRound = id;
   const round = data.rounds.find(item => item.id === id);
+  const animate = round?.state === 'running';
+  const view = round ? viewFor(data.requested, id) : null;
+  content.classList.toggle('round-running', animate);
   content.replaceChildren();
   footer.replaceChildren();
   if (!round) {
     content.append(element('p', 'empty', data.message || '这个对话没有派出任务。'));
     footer.append(tag('unknown', '暂无流程'));
   } else {
+    selections.set(data.requested, { shown: id, selected: data.selected });
+    const current = round.steps.find(step => step.current)?.key;
+    if (current && current !== view.current) view.settings.delete('step:' + current);
+    view.current = current;
     const previous = data.rounds.filter(item => item.number < round.number);
     const newer = data.rounds.filter(item => item.number > round.number);
     if (round.action) {
@@ -515,25 +675,27 @@ function render(id, focus = false, settings = new Map()) {
     meta.append(tag(round.state, statusNames[round.state]), element('span', 'muted', progress));
     const heading = element('h2', '', round.title);
     heading.tabIndex = -1;
+    const title = round.steps[round.index]?.title;
+    if (title) heading.title = title;
     hero.append(meta, heading);
     hero.append(element('p', 'small', round.note ?? (round.action ? '流程暂停，等你回复后继续。' : '当前无需你处理。')));
     if (newer.length) hero.append(element('p', 'small', '正在查看第 ' + round.number + ' 轮。最新一轮在下方。'));
     content.append(hero);
     content.append(root(round));
     const timeline = element('ol', 'timeline');
-    for (const step of round.steps) timeline.append(stepRow(step, settings));
+    for (const step of round.steps) timeline.append(stepRow(step, view, animate));
     content.append(timeline);
-    if (previous.length) content.append(history('之前 ' + previous.length + ' 轮', previous, 'previous', settings));
-    if (newer.length) content.append(history(newer.length === 1 ? '最新一轮' : '之后 ' + newer.length + ' 轮', newer, 'newer', settings));
+    if (previous.length) content.append(history('之前 ' + previous.length + ' 轮', previous, 'previous', view.settings));
+    if (newer.length) content.append(history(newer.length === 1 ? '最新一轮' : '之后 ' + newer.length + ' 轮', newer, 'newer', view.settings));
+    const needsReply = round.action;
+    const footerStatus = round.state === 'unknown' ? '是否需回复待确认' :
+      round.state === 'paused' ? '继续请回主对话' : needsReply ? '需要你回复' : '无需你处理';
+    const footerState = needsReply ? 'waiting' : ['unknown', 'paused'].includes(round.state) ? round.state : 'done';
     footer.append(
-      tag(round.action ? 'waiting' : round.state === 'unknown' ? 'unknown' : 'done',
-        round.action ? '需要你回复' : round.state === 'unknown' ? '是否需回复待确认' : '无需你处理'),
+      tag(footerState, footerStatus),
       element('span', 'muted', round.dispatchCount + ' 次派工 · ' + round.conversationCount + ' 个子对话')
     );
-    if (focus) {
-      content.parentElement.scrollTop = 0;
-      heading.focus({ preventScroll: true });
-    }
+    if (focus) heading.focus({ preventScroll: true });
   }
   if (data.warnings?.length) {
     const warnings = element('div', 'warning small');
@@ -551,31 +713,25 @@ function render(id, focus = false, settings = new Map()) {
       else content.append(notes);
     }
   }
+  restoreScroll(view);
+  syncStatusMotion();
 }
 
 function replaceData(next) {
   if (!next.rounds.length && !data.rounds.length && next.message === data.message &&
+      next.requested === data.requested &&
       JSON.stringify(next.warnings) === JSON.stringify(data.warnings)) return;
-  const sameView = data.requested && data.requested === next.requested && data.selected === next.selected;
-  const id = sameView && next.rounds.some(round => round.id === shownRound) ? shownRound : next.selected;
-  const settings = new Map();
-  const main = content.parentElement;
-  const top = sameView ? main.scrollTop : 0;
-  if (sameView) {
-    for (const item of content.querySelectorAll('details[data-key]')) settings.set(item.dataset.key, item.open);
-    const current = next.rounds.find(round => round.id === id)?.steps.find(step => step.current)?.key;
-    const previous = data.rounds.find(round => round.id === id)?.steps.find(step => step.current)?.key;
-    if (current && current !== previous) settings.delete('step:' + current);
-  } else {
-    loadedReplies.clear();
-  }
+  rememberView();
+  const previous = selections.get(next.requested);
+  const reviewingHistory = previous && previous.shown !== previous.selected;
+  const id = reviewingHistory && next.rounds.some(round => round.id === previous.shown) ? previous.shown : next.selected;
   data = next;
-  render(id, false, settings);
-  main.scrollTop = top;
+  render(id);
 }
 
 document.getElementById('header-icon').append(icon('tree'));
 document.getElementById('sample').hidden = !data.simulated;
+content.addEventListener('toggle', syncStatusMotion, true);
 if (!bridge && !preview) data.message = '无法连接 Orca 插件服务。';
 render(data.selected);
 if (bridge) {
@@ -584,11 +740,7 @@ if (bridge) {
     request: input => bridge.plugin.request('waypoint.snapshot', input, { timeoutMs: 5000 }),
     apply: replaceData,
     tick: updateDurations,
-    fail: () => {
-      if (data.rounds.length || data.message !== '暂时无法读取派工流程。') {
-        replaceData({ rounds: [], message: '暂时无法读取派工流程。' });
-      }
-    },
+    fail: () => replaceData({ rounds: [], message: '暂时无法读取派工流程。' }),
   });
   document.addEventListener('visibilitychange', refresh.visibilityChanged);
   window.addEventListener('pagehide', refresh.stop);

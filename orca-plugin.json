@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "waypoint",
   "name": "走到哪",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "从当前 Orca 对话查看派工流程和进度。",
   "author": {
     "name": "miffyblueboo",
